@@ -1,0 +1,460 @@
+--- /dev/null
++++ b/engine/include/strata/core/tail_hit_masks.hpp
+@@ -0,0 +1,13 @@
++#pragma once
++#include <cstdint>
++
++namespace strata::core {
++// Keep the original plan's 32-byte group alignment, including odd max_t.
++constexpr int tail_mask_words(int n_tok) { return (n_tok + 7) & ~7; }
++// Plan rows are unique and in [0, n_tok * k). Unlisted rows are CPU results
++// (or the existing tail-skip zeros), and must never read the stale hit buffer.
++inline void prepare_tail_hit_masks(const int32_t* dst, int count, int32_t* masks, int n_tok, int k) {
++    for (int t = 0; t < n_tok; ++t) masks[t] = 0;
++    for (int h = 0; h < count; ++h) masks[dst[h] / k] |= 1 << (dst[h] % k);
++}
++}
+--- a/engine/include/strata/kernels/native_moe.hpp
++++ b/engine/include/strata/kernels/native_moe.hpp
+@@ -18,13 +18,26 @@
+ /// n_tok rows (parts [n,k,N], weights [n,k], shared/output [n,N]) in one launch, each as the single call.
+ /// 143-amdk: native_moe_combine_multi with moe_hit_add folded in: for the rows listed in dst[0, *count) (entry index = token * k + expert,
+ /// relative to `parts` and `hits`) the expert's part is parts + hits (the add moe_hit_add made in place), then the combine as before.
+-/// Only the k = 10 vec4 case; `native_moe_combine_hits_supported` says whether a call may use it.
++/// Only the compiled top-k vec4 case; `native_moe_combine_hits_supported` says whether a call may use it.
+ bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok);
+ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
+                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
+                                          int n_tok, void* stream);
+ void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream);
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++// CUDA: same arithmetic as hits_added, using one pre-generated top-k hit mask per
++// token from the published plan. No hit-list scan, atomics or block barriers.
++void native_moe_combine_multi_hits_masked(const float* parts, const float* hits, const int32_t* masks,
++                                          const float* weights, const float* shared, float* output,
++                                          int64_t n_embd, int64_t k, int n_tok, void* stream);
++// CPU non-hit rows are read directly from mapped host memory, once per element.
++// Caller orders CPU publication before launch. GPU rows use rounded +0 + hit;
++// neither stale mapped GPU rows nor the intermediate device parts are read.
++void native_moe_combine_multi_mapped_cpu(const float* cpu_mapped, const float* hits, const int32_t* masks,
++                                         const float* weights, const float* shared, float* output,
++                                         int64_t n_embd, int64_t k, int n_tok, void* stream);
++#endif
+ /// STRATA_VERIFY_RESIDENT: the same, reading every part as `0.0f + hit[i]` - bitwise what a zeroed part row plus
+ /// moe_hit_add (parts += hit) gave, without the zero fill and the add launch.
+ void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
+--- a/engine/src/kernels/cuda/native_moe.cu
++++ b/engine/src/kernels/cuda/native_moe.cu
+@@ -27,6 +27,7 @@
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <limits>
+ #include <stdexcept>
+ 
+@@ -148,6 +149,92 @@
+     sum.w += sh.w;
+     output4[c4] = sum;
+ }
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++__global__ void combine_vec4_hit_masks(const float4* __restrict__ parts4, const float4* __restrict__ hits4,
++                                      const int32_t* __restrict__ masks,
++                                      const float* __restrict__ weights, const float4* __restrict__ shared4,
++                                      float4* __restrict__ output4, int64_t n4) {
++    const int64_t tk = blockIdx.y;
++    const int mask = __ldg(masks + tk);
++    parts4 += tk * KU * n4;
++    hits4 += tk * KU * n4;
++    weights += tk * KU;
++    shared4 += tk * n4;
++    output4 += tk * n4;
++    const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (c4 >= n4) return;
++    const float w0 = __ldg(weights + 0);
++    float4 p0 = parts4[c4];
++    if (mask & 1) { const float4 hh = hits4[c4]; p0.x += hh.x; p0.y += hh.y; p0.z += hh.z; p0.w += hh.w; }
++    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
++#pragma unroll
++    for (int expert = 1; expert < KU; ++expert) {
++        const float w = __ldg(weights + expert);
++        float4 p = parts4[int64_t(expert) * n4 + c4];
++        if ((mask >> expert) & 1) { const float4 hh = hits4[int64_t(expert) * n4 + c4]; p.x += hh.x; p.y += hh.y; p.z += hh.z; p.w += hh.w; }
++        sum.x = fmaf(p.x, w, sum.x);
++        sum.y = fmaf(p.y, w, sum.y);
++        sum.z = fmaf(p.z, w, sum.z);
++        sum.w = fmaf(p.w, w, sum.w);
++    }
++    const float4 sh = shared4[c4];
++    sum.x += sh.x;
++    sum.y += sh.y;
++    sum.z += sh.z;
++    sum.w += sh.w;
++    output4[c4] = sum;
++}
++// One aligned vector read, with explicit volatile system-scope semantics.
++// The same mapped buffer is rewritten by the CPU for every layer/replay.
++// Completion/publication ordering remains in Verifier's preceding wait kernel.
++__device__ __forceinline__ float4 load_mapped_vec4(const float4* p) {
++    float4 v;
++    asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];"
++        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p) : "memory");
++    return v;
++}
++__global__ void combine_vec4_mapped_cpu(const float4* __restrict__ cpu4, const float4* __restrict__ hits4,
++                                      const int32_t* __restrict__ masks,
++                                      const float* __restrict__ weights, const float4* __restrict__ shared4,
++                                      float4* __restrict__ output4, int64_t n4) {
++    const int64_t tk = blockIdx.y;
++    const int mask = __ldg(masks + tk);
++    cpu4 += tk * KU * n4;
++    hits4 += tk * KU * n4;
++    weights += tk * KU;
++    shared4 += tk * n4;
++    output4 += tk * n4;
++    const int64_t c4 = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (c4 >= n4) return;
++    const float w0 = __ldg(weights + 0);
++    float4 p0;
++    if (mask & 1) {
++        const float4 hh = hits4[c4];
++        p0 = make_float4(__fadd_rn(0.0f, hh.x), __fadd_rn(0.0f, hh.y), __fadd_rn(0.0f, hh.z), __fadd_rn(0.0f, hh.w));
++    } else p0 = load_mapped_vec4(cpu4 + c4);
++    float4 sum = make_float4(p0.x * w0, p0.y * w0, p0.z * w0, p0.w * w0);
++#pragma unroll
++    for (int expert = 1; expert < KU; ++expert) {
++        const float w = __ldg(weights + expert);
++        float4 p;
++        if ((mask >> expert) & 1) {
++            const float4 hh = hits4[int64_t(expert) * n4 + c4];
++            p = make_float4(__fadd_rn(0.0f, hh.x), __fadd_rn(0.0f, hh.y), __fadd_rn(0.0f, hh.z), __fadd_rn(0.0f, hh.w));
++        } else p = load_mapped_vec4(cpu4 + int64_t(expert) * n4 + c4);
++        sum.x = fmaf(p.x, w, sum.x);
++        sum.y = fmaf(p.y, w, sum.y);
++        sum.z = fmaf(p.z, w, sum.z);
++        sum.w = fmaf(p.w, w, sum.w);
++    }
++    const float4 sh = shared4[c4];
++    sum.x += sh.x;
++    sum.y += sh.y;
++    sum.z += sh.z;
++    sum.w += sh.w;
++    output4[c4] = sum;
++}
++#endif
++
+ bool valid_span(const void* p, size_t bytes) {
+     const auto address = reinterpret_cast<uintptr_t>(p);
+     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
+@@ -200,6 +287,39 @@
+     const auto error = cudaGetLastError();
+     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+ }
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++void native_moe_combine_multi_hits_masked(const float* parts, const float* hits, const int32_t* masks,
++                                         const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
++                                         int n_tok, void* stream) {
++    if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || !hits || !masks || ((uintptr_t) hits & 15u) != 0)
++        throw std::invalid_argument("native MoE combine (hits added) requires the compiled top-k, aligned spans, 1..8 tokens");
++    static std::atomic<bool> reported{false};
++    if (!reported.exchange(true, std::memory_order_relaxed))
++        std::fprintf(stderr, "strata CUDA tail fuse: captured premasked k=%lld N=%lld T=%d\n", (long long) k, (long long) n_embd, n_tok);
++    const int64_t n4 = n_embd >> 2;
++    combine_vec4_hit_masks<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
++        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), masks, weights,
++        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
++    const auto error = cudaGetLastError();
++    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
++}
++void native_moe_combine_multi_mapped_cpu(const float* cpu_mapped, const float* hits, const int32_t* masks,
++                                         const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
++                                         int n_tok, void* stream) {
++    if (!stream || !native_moe_combine_hits_supported(cpu_mapped, shared, output, n_embd, k, n_tok) || !hits || !masks || ((uintptr_t) hits & 15u) != 0)
++        throw std::invalid_argument("native MoE combine (hits added) requires the compiled top-k, aligned spans, 1..8 tokens");
++    static std::atomic<bool> reported{false};
++    if (!reported.exchange(true, std::memory_order_relaxed))
++        std::fprintf(stderr, "strata CUDA direct combine: captured mapped CPU k=%lld N=%lld T=%d\n", (long long) k, (long long) n_embd, n_tok);
++    const int64_t n4 = n_embd >> 2;
++    combine_vec4_mapped_cpu<<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
++        reinterpret_cast<const float4*>(cpu_mapped), reinterpret_cast<const float4*>(hits), masks, weights,
++        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
++    const auto error = cudaGetLastError();
++    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
++}
++#endif
++
+ void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
+     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -5,6 +5,7 @@
+ #define STRATA_VERIFY_HGL 1
+ #endif
+ #include "strata/core/batch_rows.hpp"
++#include "strata/core/tail_hit_masks.hpp"
+ #include "strata/core/per_device_flag.hpp"
+ #include "strata/core/sm75_series.hpp"
+ #include "strata/core/sm120_series.hpp"
+@@ -552,6 +553,25 @@
+ #endif
+ }
+ 
++// The local SM75 combine uses top-k masks from the host plan.
++bool cuda_tail_fuse_on() {
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++    static const bool on = [] { const char* e = std::getenv("STRATA_CUDA_TAIL_FUSE"); return e && std::atoi(e) == 1; }();
++    return on;
++#else
++    return false;
++#endif
++}
++
++bool cuda_direct_combine_on() {
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++    static const bool on = [] { const char* e = std::getenv("STRATA_CUDA_DIRECT_COMBINE"); return e && std::atoi(e) == 1; }();
++    return on;
++#else
++    return false;
++#endif
++}
++
+ bool one_token_self_commit() {
+ #if defined(STRATA_USE_HIP)
+     static const bool on = [] {
+@@ -1181,6 +1201,7 @@
+         const int64_t ptr_off = (i32 + 1) & ~1ll;
+         dst2_off_ = (ptr_off + 4 * cap + (cap + 1) + 1 + 1) & ~1ll;
+         plan_i32_ = dst2_off_ + 2 * kStagingBlobs;
++        if (cuda_tail_fuse_on()) plan_i32_ += tail_mask_words((int) T);
+         if (!mapped((size_t) plan_i32_ * 4 * 2 + 64, (void**) &h_plan_, (void**) &m_plan_)) {
+             err = "verify: mapped plan allocation failed " + strata::core::pin_exhausted_hint();
+             return false;
+@@ -2858,6 +2879,11 @@
+             }
+         };
+         bool hits_in_combine = false;
++        const bool hits_pre_masked = cuda_tail_fuse_on() && !ar_on() && !device_plan_ &&
++            !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 && n <= 8 &&
++            native_moe_combine_enabled() &&
++            native_moe_combine_hits_supported(parts_out, shared_ + tb * N, bo_ + tb * N, N, K, n);
++        const bool direct_cpu = hits_pre_masked && cuda_direct_combine_on() && !fuse_rows_on();
+         if (ar_on()) {
+             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
+             stamp(l, 19, grp);
+@@ -2956,16 +2982,16 @@
+                 else if (fuse_rows)   // the wait folded into the copy's blocks
+                     copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                                 p_dst, p_counts + 1, cs);
+-                else if (dec_batch)   // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
++                else if (dec_batch && !direct_cpu)
+                     copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
+                                           p_dst, p_counts + 1, cs);
+-                else
++                else if (!direct_cpu)
+                     copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
+             }
+-            // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
+-            hits_in_combine = fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
++            // Fuse the hit add into the combine; the CPU-ready wait above also orders the mapped read.
++            hits_in_combine = hits_pre_masked || (fuse_hits_on() && !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+                               native_moe_combine_enabled() && n <= 8 &&
+-                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
++                              native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
+             strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld", (long) (fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr), (long) hits_in_combine);
+             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+         }
+@@ -2982,6 +3008,17 @@
+         } else
+         if (hits_in_combine) {
+             try {
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++                if (hits_pre_masked) {
++                    const int32_t* masks = pl + plan_i32_ - tail_mask_words(max_t_);
++                    if (direct_cpu)
++                        native_moe_combine_multi_mapped_cpu(m_ymiss_ + (size_t) tb * K * N, hit_out, masks,
++                                                           w_ + tb * K, shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
++                    else
++                        native_moe_combine_multi_hits_masked(parts_out, hit_out, masks, w_ + tb * K,
++                                                            shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
++                } else
++#endif
+                 native_moe_combine_multi_hits_added(parts_ + (size_t) tb * K * N, hit_out, p_dst, p_counts + 1, w_ + tb * K,
+                                                     shared_ + tb * N, bo_ + tb * N, N, K, n, cs);
+             } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+@@ -4473,6 +4510,12 @@
+ 
+ void Verifier::publish_plan(void* ctx) {
+     Verifier* v = (Verifier*) ctx;
++    if (cuda_tail_fuse_on()) {
++        const int k = (int) v->ss_->k;
++        if (k > 0 && k <= 16 && v->sink_.cap == (int64_t) v->max_t_ * k)
++            prepare_tail_hit_masks(v->sink_.dst, v->sink_.counts[1],
++                                   v->sink_.counts + v->plan_i32_ - tail_mask_words(v->max_t_), v->max_t_, k);
++    }
+     strata_store_fence();
+     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+ }
+--- /dev/null
++++ b/engine/tests/core/q4_tail_fuse_parity.cpp
+@@ -0,0 +1,63 @@
++#include "strata/core/tail_hit_masks.hpp"
++#include "strata/kernels/native_moe.hpp"
++#include "strata/kernels/s2_expert_grouped.hpp"
++#include <cuda_runtime.h>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#include <stdexcept>
++#include <vector>
++
++static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
++template<class T> T* upload(const std::vector<T>& h) {
++    T* d = nullptr; ck(cudaMalloc(&d, h.size() * sizeof(T)));
++    ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice)); return d;
++}
++int main() {
++    try {
++        cudaStream_t s; ck(cudaStreamCreate(&s));
++        constexpr int N = 2048, K = 8;
++        std::mt19937 gen(173);
++        std::uniform_real_distribution<float> rng(-3.0f, 3.0f);
++        int cases = 0, negative = 0;
++        for (int T = 1; T <= 8; ++T) for (int pattern = 0; pattern < 5; ++pattern) {
++            std::vector<float> p(T*K*N), h(p.size()), w(T*K), sh(T*N), a(sh.size()), b(sh.size());
++            std::vector<int32_t> dst, masks(T), expected(T);
++            for (float& v : p) v = rng(gen);
++            for (float& v : h) v = rng(gen); // stale non-hit rows must be ignored
++            for (float& v : w) v = rng(gen);
++            for (float& v : sh) v = rng(gen);
++            for (int r = T*K-1; r >= 0; --r) {
++                const bool hit = pattern == 1 || (pattern == 2 && r % 2 == 0) ||
++                                 (pattern == 3 && r % K == K - 1) || (pattern == 4 && gen() % 3 == 0);
++                if (hit) { dst.push_back(r); expected[r/K] |= 1 << (r%K); }
++            }
++            strata::core::prepare_tail_hit_masks(dst.data(), int(dst.size()), masks.data(), T, K);
++            if (masks != expected) throw std::runtime_error("host plan mask mismatch");
++            auto* dp = upload(p); auto* dh = upload(h); auto* dw = upload(w); auto* ds = upload(sh);
++            auto* da = upload(a); auto* db = upload(b); auto* dm = upload(masks);
++            std::vector<int32_t> dlist = dst; if (dlist.empty()) dlist.push_back(0);
++            auto* dd = upload(dlist); auto* dc = upload(std::vector<int32_t>{int(dst.size())});
++            strata::kernels::moe_hit_add(dp, dh, dd, dc, T*K, N, s);
++            strata::kernels::native_moe_combine_multi(dp, dw, ds, da, N, K, T, s);
++            ck(cudaMemcpyAsync(dp, p.data(), p.size()*4, cudaMemcpyHostToDevice, s));
++            strata::kernels::native_moe_combine_multi_hits_masked(dp, dh, dm, dw, ds, db, N, K, T, s);
++            ck(cudaStreamSynchronize(s));
++            ck(cudaMemcpy(a.data(), da, a.size()*4, cudaMemcpyDeviceToHost));
++            ck(cudaMemcpy(b.data(), db, b.size()*4, cudaMemcpyDeviceToHost));
++            if (std::memcmp(a.data(), b.data(), a.size()*4)) throw std::runtime_error("GPU byte parity mismatch");
++            if (T == 4 && pattern == 2) {
++                masks[0] ^= 1; ck(cudaMemcpy(dm, masks.data(), T*4, cudaMemcpyHostToDevice));
++                strata::kernels::native_moe_combine_multi_hits_masked(dp, dh, dm, dw, ds, db, N, K, T, s);
++                ck(cudaStreamSynchronize(s)); ck(cudaMemcpy(b.data(), db, b.size()*4, cudaMemcpyDeviceToHost));
++                negative = std::memcmp(a.data(), b.data(), a.size()*4) != 0;
++                if (!negative) throw std::runtime_error("corrupted mask was not detected");
++            }
++            for (void* d : { (void*)dp, (void*)dh, (void*)dw, (void*)ds, (void*)da, (void*)db, (void*)dm, (void*)dd, (void*)dc }) ck(cudaFree(d));
++            ++cases;
++        }
++        ck(cudaStreamDestroy(s));
++        std::printf("PASS: %d cases, N=2048 K=8 T=1..8, byte parity; corrupted-mask detection=%d\n", cases, negative);
++        return 0;
++    } catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; }
++}
+--- /dev/null
++++ b/engine/tests/core/q4_direct_combine_parity.cpp
+@@ -0,0 +1,80 @@
++#include "strata/core/tail_hit_masks.hpp"
++#include "strata/kernels/elementwise.hpp"
++#include "strata/kernels/native_moe.hpp"
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <random>
++#include <stdexcept>
++#include <vector>
++
++static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
++template<class T> T* upload(const std::vector<T>& h) {
++    T* d = nullptr; ck(cudaMalloc(&d, h.size()*sizeof(T)));
++    ck(cudaMemcpy(d, h.data(), h.size()*sizeof(T), cudaMemcpyHostToDevice)); return d;
++}
++int main() {
++    try {
++        constexpr int N = 2048, K = 8;
++        cudaStream_t s; ck(cudaStreamCreate(&s));
++        std::mt19937 gen(174); std::uniform_real_distribution<float> rng(-3,3);
++        int cases=0, negative=0;
++        for (int T=1; T<=8; ++T) for (int pattern=0; pattern<5; ++pattern) {
++            std::vector<float> cpu(T*K*N), hit(cpu.size()), poison(cpu.size(), std::numeric_limits<float>::quiet_NaN());
++            std::vector<float> w(T*K), sh(T*N), a(sh.size()), b(sh.size()), retained(cpu.size());
++            std::vector<int32_t> rows, masks(T);
++            for (float& x:cpu) x=rng(gen);
++            for (float& x:hit) x=rng(gen);
++            for (float& x:w) x=rng(gen);
++            for (float& x:sh) x=rng(gen);
++            for (size_t i=0; i<hit.size(); i+=17) hit[i]=0.0f;
++            for (size_t i=1; i<hit.size(); i+=19) hit[i]=-0.0f;
++            for (size_t i=2; i<hit.size(); i+=23) hit[i]=std::numeric_limits<float>::denorm_min();
++            for (size_t i=3; i<hit.size(); i+=29) hit[i]=-std::numeric_limits<float>::denorm_min();
++            for (int r=T*K-1; r>=0; --r) {
++                bool gpu=pattern==1 || (pattern==2 && r%2==0) || (pattern==3 && r % K == K - 1) || (pattern==4 && gen()%3==0);
++                if (gpu) { rows.push_back(r); std::fill(cpu.begin()+r*N,cpu.begin()+(r+1)*N,std::numeric_limits<float>::quiet_NaN()); }
++            }
++            strata::core::prepare_tail_hit_masks(rows.data(),int(rows.size()),masks.data(), T, K);
++            float *hm=nullptr, *mm=nullptr;
++            ck(cudaHostAlloc(&hm,cpu.size()*4,cudaHostAllocMapped)); ck(cudaHostGetDevicePointer(&mm,hm,0));
++            std::copy(cpu.begin(),cpu.end(),hm);
++            auto* pa=upload(poison); auto* dh=upload(hit); auto* dw=upload(w); auto* ds=upload(sh);
++            auto* da=upload(a); auto* db=upload(b); auto* dm=upload(masks);
++            auto list=rows; if (list.empty()) list.push_back(0);
++            auto* dl=upload(list); auto* dc=upload(std::vector<int32_t>{int(rows.size())});
++            cudaGraph_t graph; cudaGraphExec_t exec;
++            ck(cudaStreamBeginCapture(s,cudaStreamCaptureModeThreadLocal));
++            strata::kernels::copy_rows_from_mapped(pa,mm,T*K,N,dl,dc,s);
++            strata::kernels::native_moe_combine_multi_hits_masked(pa,dh,dm,dw,ds,da,N,K,T,s);
++            strata::kernels::native_moe_combine_multi_mapped_cpu(mm,dh,dm,dw,ds,db,N,K,T,s);
++            ck(cudaStreamEndCapture(s,&graph)); ck(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
++            for (int replay=0; replay<2; ++replay) {
++                if (replay) for (int r=0; r<T*K; ++r) if (!((masks[r/K]>>(r%K))&1))
++                    for (int j=0; j<N; ++j) hm[r*N+j]=cpu[r*N+j]=-cpu[r*N+j]+float(r+1)*0.125f;
++                ck(cudaGraphLaunch(exec,s));
++            ck(cudaStreamSynchronize(s));
++            ck(cudaMemcpy(a.data(),da,a.size()*4,cudaMemcpyDeviceToHost));
++            ck(cudaMemcpy(b.data(),db,b.size()*4,cudaMemcpyDeviceToHost));
++
++            if (std::memcmp(a.data(),b.data(),a.size()*4)) throw std::runtime_error("mapped copy/combine byte parity mismatch");
++            if (std::memcmp(hm,cpu.data(),cpu.size()*4)) throw std::runtime_error("mapped input was unexpectedly written");
++            }
++            ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
++            if (T==3 && pattern==2) {
++                masks[0]^=1; ck(cudaMemcpy(dm,masks.data(),T*4,cudaMemcpyHostToDevice));
++                strata::kernels::native_moe_combine_multi_mapped_cpu(mm,dh,dm,dw,ds,db,N,K,T,s);
++                ck(cudaStreamSynchronize(s)); ck(cudaMemcpy(b.data(),db,b.size()*4,cudaMemcpyDeviceToHost));
++                negative=std::memcmp(a.data(),b.data(),a.size()*4)!=0;
++                if (!negative) throw std::runtime_error("stale-row negative control was not detected");
++            }
++            for (void* d:{(void*)pa,(void*)dh,(void*)dw,(void*)ds,(void*)da,(void*)db,(void*)dm,(void*)dl,(void*)dc}) ck(cudaFree(d));
++            ck(cudaFreeHost(hm)); ++cases;
++        }
++        ck(cudaStreamDestroy(s));
++        std::printf("PASS: %d mapped-host cases, N=2048 K=8 T=1..8; byte parity, two graph replays with changed CPU values, stale GPU-row poison, signed-zero/subnormal inputs; wrong-mask detection=%d\n",cases,negative);
++        return 0;
++    } catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; }
++}
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -1078,3 +1078,10 @@
+ else()
+   message(STATUS "strata tests: OFF (STRATA_BUILD_TESTS=OFF)")
+ endif()
++
++if(STRATA_ENABLE_CUDA AND STRATA_GEOMETRY STREQUAL "q4_lite")
++  foreach(probe q4_tail_fuse_parity q4_direct_combine_parity)
++    add_executable(${probe} EXCLUDE_FROM_ALL tests/core/${probe}.cpp)
++    target_link_libraries(${probe} PRIVATE strata_kernels CUDA::cudart)
++  endforeach()
++endif()
